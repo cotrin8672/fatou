@@ -87,6 +87,26 @@ local function painted_warning()
   end
 end
 assert(vim.wait(10000, painted_warning, 20), 'warning not painted')
+local function apply_action_at(line, expected, col)
+  local seen
+  local old_notify = vim.notify
+  vim.notify = function(message, level, opts)
+    if message:find(expected, 1, true) then seen = message end
+    old_notify(message, level, opts)
+  end
+  vim.api.nvim_win_set_cursor(0, {line + 1, col or 0})
+  vim.lsp.buf.code_action({
+    apply = true,
+    filter = function(action)
+      return type(action.command) == 'table' and action.command.command == 'fatou.explainCompilerPerformance'
+    end,
+  })
+  assert(vim.wait(10000, function() return seen ~= nil end, 20), 'no explanation for ' .. expected)
+  assert(seen:find('Specialization:', 1, true))
+  vim.notify = old_notify
+end
+apply_action_at(perf_line + 1, '@code_warntype')
+
 
 vim.api.nvim_buf_set_lines(buf, perf_line, perf_line + 1, false, {'    𐐀 = 2'})
 await_warning(false)
@@ -116,6 +136,11 @@ assert(vim.wait(45000, function()
     and info.message:find('work', 1, true) and warning.code == 'runtime-dispatch'
     and warning.severity == vim.diagnostic.severity.WARN
 end, 20), vim.inspect(compiler_rows()))
+for _, row in ipairs(compiler_rows()) do
+  if row.code == 'captured-boxed-variable' then
+    apply_action_at(row.lnum, 'Check which scope reassigns', row.col)
+  end
+end
 vim.cmd.FatouCompilerHintsClear()
 await_warning(false)
 print('Fatou compiler: custom closure driver rendered captured-box Information and direct-dispatch Warning')

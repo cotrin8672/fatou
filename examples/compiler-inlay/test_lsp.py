@@ -32,6 +32,7 @@ class Wire:
         self.refreshes = 0
         self.diagnostic_refreshes = 0
         self.publishes = []
+        self.messages = []
 
     def send(self, **params):
         content = json.dumps({"jsonrpc": "2.0", **params}).encode()
@@ -56,6 +57,8 @@ class Wire:
                 self.refreshes += 1
             if reply.get("method") == "workspace/diagnostic/refresh":
                 self.diagnostic_refreshes += 1
+            if reply.get("method") == "window/showMessage":
+                self.messages.append(reply["params"]["message"])
             if reply.get("method") == "textDocument/publishDiagnostics":
                 self.publishes.append(reply["params"])
             if "method" in reply and "id" in reply:
@@ -233,8 +236,28 @@ def run(encoding, pull=True, refresh_key="diagnostic"):
             [warning] = compiler_diags(rows)
             assert warning["code"] == "runtime-dispatch" and warning["severity"] == 2
             assert warning["range"] == expected_range, (encoding, warning)
+            assert "fatou.explainCompilerPerformance" in init["capabilities"]["executeCommandProvider"]["commands"]
+            actions = c.request("textDocument/codeAction", {
+                "textDocument": {"uri": URI}, "range": warning["range"],
+                "context": {"diagnostics": [warning], "only": ["quickfix"]},
+            })["result"]
+            [action] = [a for a in actions if a.get("command", {}).get("command") == "fatou.explainCompilerPerformance"]
+            assert "edit" not in action and action["diagnostics"] == [warning]
+            cmd = action["command"]
+            command = {"command": cmd["command"], "arguments": cmd["arguments"]}
+            assert "result" in c.request("workspace/executeCommand", command)
+            assert "@code_warntype" in c.messages[-1] and "Vector{Any}" in c.messages[-1]
+            assert "𐐀" in c.messages[-1] and "not proven call inputs" in c.messages[-1]
+            elsewhere = c.request("textDocument/codeAction", {
+                "textDocument": {"uri": URI},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "context": {"diagnostics": [warning], "only": ["quickfix"]},
+            })["result"]
+            assert not any(a.get("command", {}).get("command") == cmd["command"] for a in elsewhere or [])
+
             c.send(method="textDocument/didSave", params={"textDocument": {"uri": URI}})
             assert not compiler_diags(pull_report()["items"] if pull else pushed(False))
+            assert "error" in c.request("workspace/executeCommand", command), "a saved version invalidates old actions"
             assert import_(target(), snapshot)["result"] == {"imported": len(snapshot["hints"])}
             assert compiler_diags(pull_report()["items"] if pull else pushed(True))
             c.request("fatou/compilerHintsClear", {})

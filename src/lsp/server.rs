@@ -251,6 +251,10 @@ fn server_capabilities(encoding: PositionEncoding, pull_diagnostics: bool) -> Se
             work_done_progress_options: Default::default(),
             resolve_provider: None,
         })),
+        execute_command_provider: Some(lsp_types::ExecuteCommandOptions {
+            commands: vec![super::compiler_hints::EXPLAIN.into()],
+            ..Default::default()
+        }),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_range_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),

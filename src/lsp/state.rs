@@ -199,6 +199,7 @@ struct ReadMeta {
     text: Option<Arc<TextBuffer>>,
     rewrite_epoch: Option<u64>,
     compiler_diag_stale: Option<bool>,
+    compiler_actions: Vec<serde_json::Value>,
 }
 
 pub(crate) struct GlobalState {
@@ -339,6 +340,7 @@ impl GlobalState {
     pub(crate) fn on_request(&mut self, req: Request) {
         match req.method.as_str() {
             CodeActionRequest::METHOD => self.on_code_action(req),
+            "workspace/executeCommand" => self.on_execute_command(req),
             DocumentDiagnosticRequest::METHOD => self.on_document_diagnostic(req),
             Formatting::METHOD => self.on_formatting(req),
             RangeFormatting::METHOD => self.on_range_formatting(req),
@@ -463,7 +465,15 @@ impl GlobalState {
             return;
         }
         let rules = Arc::clone(&self.config_for(&uri).rules);
+        let actions = self
+            .compiler_snapshot(&uri)
+            .map_or_else(Vec::new, |snapshot| {
+                snapshot.performance_actions(params.range)
+            });
         let reply = self.rewrite_reply(id.clone(), Some(&uri));
+        let meta = self.inflight_reads.get_mut(&id).unwrap();
+        meta.compiler_diag_stale = Some(false);
+        meta.compiler_actions = actions;
         self.dispatch_read(ReadJob::CodeAction {
             id,
             path: path_for(&uri),
@@ -473,6 +483,53 @@ impl GlobalState {
             uri,
             sender: reply,
         });
+    }
+
+    fn on_execute_command(&mut self, req: Request) {
+        #[derive(serde::Deserialize)]
+        struct Selection {
+            uri: Uri,
+            ticket: String,
+            index: usize,
+        }
+        let id = req.id.clone();
+        let Ok((_, params)) =
+            req.extract::<lsp_types::ExecuteCommandParams>("workspace/executeCommand")
+        else {
+            self.respond_err(id, "invalid executeCommand params");
+            return;
+        };
+        let [selection] = params.arguments.as_slice() else {
+            self.respond_err(id, "expected one compiler diagnostic selection");
+            return;
+        };
+        if params.command != compiler_hints::EXPLAIN {
+            self.respond_err(id, "unknown command");
+            return;
+        }
+        let message = serde_json::from_value::<Selection>(selection.clone())
+            .ok()
+            .and_then(|selection| {
+                self.compiler_snapshot(&selection.uri)
+                    .filter(|snapshot| snapshot.ticket == selection.ticket)
+                    .and_then(|snapshot| snapshot.explain(selection.index))
+            });
+        let Some(message) = message else {
+            self.respond_err(
+                id,
+                "compiler diagnostic is stale; save and inspect the current result",
+            );
+            return;
+        };
+        let note = Notification::new(
+            "window/showMessage".into(),
+            lsp_types::ShowMessageParams {
+                typ: lsp_types::MessageType::INFO,
+                message,
+            },
+        );
+        let _ = self.sender.send(Message::Notification(note));
+        self.respond_ok(id, serde_json::Value::Null);
     }
 
     fn on_formatting(&mut self, req: Request) {
@@ -685,7 +742,8 @@ impl GlobalState {
             self.encoding,
         );
         match result {
-            Ok(snapshot) => {
+            Ok(mut snapshot) => {
+                snapshot.ticket = params.ticket;
                 let count = snapshot.len();
                 let previous = self.compiler_hints.replace(snapshot);
                 self.respond_ok(id, serde_json::json!({"imported": count}));
@@ -704,17 +762,18 @@ impl GlobalState {
         }
     }
 
+    fn compiler_snapshot(&self, uri: &Uri) -> Option<&compiler_hints::ImportedHints> {
+        self.compiler_hints.as_ref().filter(|s| {
+            s.uri == *uri
+                && self
+                    .documents
+                    .get(uri)
+                    .is_some_and(|d| d.version == s.version)
+        })
+    }
+
     fn compiler_diagnostics(&self, uri: &Uri) -> &[Diagnostic] {
-        self.compiler_hints
-            .as_ref()
-            .filter(|s| {
-                s.uri == *uri
-                    && self
-                        .documents
-                        .get(uri)
-                        .is_some_and(|d| d.version == s.version)
-            })
-            .map_or(&[], |s| &s.diagnostics)
+        self.compiler_snapshot(uri).map_or(&[], |s| &s.diagnostics)
     }
 
     fn compiler_diagnostics_changed(&mut self, previous: Option<&compiler_hints::ImportedHints>) {
@@ -727,13 +786,6 @@ impl GlobalState {
             .filter(|s| !s.diagnostics.is_empty())
             .map(|s| &s.uri);
         if old.is_none() && new.is_none() {
-            return;
-        }
-        if old == new
-            && previous
-                .zip(self.compiler_hints.as_ref())
-                .is_some_and(|(a, b)| a.diagnostics == b.diagnostics)
-        {
             return;
         }
         // Invalidate only diagnostic reads for affected documents; a compiler
@@ -1337,6 +1389,7 @@ impl GlobalState {
                 text: document.map(|doc| Arc::clone(&doc.text)),
                 rewrite_epoch,
                 compiler_diag_stale: None,
+                compiler_actions: Vec::new(),
             },
         );
         ReadReply::new(self.out_tx.clone()).with_cancelled(cancelled)
@@ -1837,7 +1890,7 @@ impl GlobalState {
     ///   against the current buffer instead of applying a stale result.
     /// - otherwise → forward the worker's response unchanged.
     fn on_read_reply(&mut self, message: Message, membership_generation: Option<u64>) {
-        let Message::Response(response) = message else {
+        let Message::Response(mut response) = message else {
             return;
         };
         let Some(meta) = self.inflight_reads.remove(&response.id) else {
@@ -1867,6 +1920,15 @@ impl GlobalState {
             );
             let _ = self.sender.send(Message::Response(stale));
             return;
+        }
+        if !meta.compiler_actions.is_empty()
+            && let Ok(result) = &mut response.response_result
+        {
+            if result.is_null() {
+                *result = serde_json::Value::Array(meta.compiler_actions);
+            } else if let Some(items) = result.as_array_mut() {
+                items.extend(meta.compiler_actions);
+            }
         }
         let _ = self.sender.send(Message::Response(response));
     }

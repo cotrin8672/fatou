@@ -61,6 +61,13 @@ but inspect rather than run its body.
   builtin calls (including builtin splat forwarding), statically resolved
   invokes, inlined callees, and ambiguous macro-covered lines are excluded.
 
+Use your editor's Code Action menu on either diagnostic to inspect the
+selected specialization and the next place to look. Dynamic dispatch points
+to the called value and argument types; boxed captures point to reassignment
+and distinguish shared state from a by-value snapshot. These actions give
+guidance without executing Julia, adding type assertions, or modifying code.
+A saved, cleared, or replaced report invalidates its old actions.
+
 For example, choose `performance` in the bundled fixture and
 `Tuple{Vector{Any}}` to see a warning at the use of an erased value. The
 same function specialized at `Tuple{Vector{Int}}` does not warn.

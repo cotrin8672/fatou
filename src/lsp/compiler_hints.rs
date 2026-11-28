@@ -16,6 +16,7 @@ use crate::text::{PositionEncoding, TextBuffer};
 
 pub(super) const TARGET: &str = "fatou/compilerHintsTarget";
 pub(super) const IMPORT: &str = "fatou/compilerHintsImport";
+pub(super) const EXPLAIN: &str = "fatou.explainCompilerPerformance";
 pub(super) const CLEAR: &str = "fatou/compilerHintsClear";
 
 const MAX_SOURCE_BYTES: usize = 1_048_576;
@@ -88,7 +89,10 @@ pub(super) struct ImportedHints {
     pub(super) uri: Uri,
     pub(super) version: i32,
     hints: Vec<InlayHint>,
+    any_assignments: Vec<(u32, String)>,
     pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) signature: String,
+    pub(super) ticket: String,
 }
 
 fn safe_display(s: &str, limit: usize) -> bool {
@@ -148,6 +152,7 @@ impl ImportedHints {
         }
         let lines = buffer.line_index();
         let mut hints = Vec::with_capacity(snapshot.hints.len());
+        let mut any_assignments = Vec::new();
         for hint in snapshot.hints {
             if !safe_display(&hint.anchor, 256)
                 || !safe_display(&hint.inferred_type, 512)
@@ -199,6 +204,11 @@ impl ImportedHints {
                 _ => "",
             };
             let position = lines.byte_to_position(hint.end_byte, encoding);
+            if matches!(hint.kind, HintKind::Assignment)
+                && matches!(hint.inferred_type.as_str(), "Any" | "Core.Any")
+            {
+                any_assignments.push((position.line, hint.anchor.clone()));
+            }
             let mut chars = hint.inferred_type.chars();
             let mut compact: String = chars.by_ref().take(58).collect();
             if chars.next().is_some() {
@@ -309,8 +319,77 @@ impl ImportedHints {
             uri,
             version,
             hints,
+            any_assignments,
             diagnostics,
+            signature: snapshot.signature,
+            ticket: String::new(),
         })
+    }
+
+    pub(super) fn performance_actions(&self, range: Range) -> Vec<serde_json::Value> {
+        let key = |p: lsp_types::Position| (p.line, p.character);
+        self.diagnostics
+            .iter()
+            .enumerate()
+            .filter_map(|(index, diag)| {
+                let overlaps = key(range.start) < key(diag.range.end)
+                    && if range.start == range.end {
+                        key(diag.range.start) <= key(range.end)
+                    } else {
+                        key(diag.range.start) < key(range.end)
+                    };
+                if !overlaps {
+                    return None;
+                }
+                let title = match &diag.code {
+                    Some(NumberOrString::String(code)) if code == "runtime-dispatch" => {
+                        "Inspect the dynamic call and its argument types"
+                    }
+                    _ => "Inspect the boxed capture and its reassignment",
+                };
+                Some(serde_json::json!({
+                    "title": title, "kind": "quickfix", "diagnostics": [diag],
+                    "command": {"title": title, "command": EXPLAIN,
+                        "arguments": [{"uri": self.uri, "ticket": self.ticket, "index": index}]}
+                }))
+            })
+            .collect()
+    }
+
+    pub(super) fn explain(&self, index: usize) -> Option<String> {
+        let row = self.diagnostics.get(index)?;
+        let Some(NumberOrString::String(code)) = &row.code else {
+            return None;
+        };
+        let guidance = if code == "runtime-dispatch" {
+            "Inspect the called value and arguments with @code_warntype for the same specialization. If a value comes from a container, check its element type; if it comes from a struct (including a callback), check whether the field is abstract. A concrete field parameter or a function barrier can keep dispatch outside a hot loop. Save again and benchmark with representative values."
+        } else {
+            "Check which scope reassigns the captured variable. If only the contents need to change, keep the captured binding fixed and mutate the value. If the inner function only needs a snapshot, a let binding can help; do not use it when later reassignments must be shared. Save again and compare allocations."
+        };
+        let mut related = String::new();
+        if code == "runtime-dispatch" {
+            let line = row.range.start.line;
+            let mut nearby: Vec<_> = self
+                .any_assignments
+                .iter()
+                .filter(|(l, _)| *l <= line && line - *l <= 5)
+                .collect();
+            nearby.sort_by_key(|(l, name)| (line - l, name.as_str()));
+            if !nearby.is_empty() {
+                related.push_str("\nNearby assignments inferred as Any (not proven call inputs):");
+                for (l, name) in nearby.into_iter().take(4) {
+                    use std::fmt::Write as _;
+                    let _ = write!(related, " {name} (line {})", l + 1);
+                }
+            }
+        }
+        Some(format!(
+            "{} (line {})\nSpecialization: {}\n{}{related}\n\n{guidance}",
+            code,
+            row.range.start.line + 1,
+            self.signature,
+            row.message
+        ))
     }
 
     pub(super) fn len(&self) -> usize {
