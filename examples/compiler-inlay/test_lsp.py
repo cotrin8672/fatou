@@ -64,7 +64,7 @@ class Wire:
                 return reply
 
 
-def run(encoding, pull=True):
+def run(encoding, pull=True, refresh_key="diagnostic"):
     c = Wire(HERE)
     p = c.p
     try:
@@ -73,7 +73,7 @@ def run(encoding, pull=True):
             {
                 "rootUri": None,
                 "capabilities": {
-                    "workspace": {"inlayHint": {"refreshSupport": True}, "diagnostic": {"refreshSupport": True}},
+                    "workspace": {"inlayHint": {"refreshSupport": True}, refresh_key: {"refreshSupport": True}},
                     "general": {"positionEncodings": [encoding]},
                     **({"textDocument": {"diagnostic": {}}} if pull else {}),
                 },
@@ -260,3 +260,4 @@ for enc in ("utf-8", "utf-16"):
     run(enc)
     if len(extra_reports) == 4:
         run(enc, pull=False)
+        run(enc, refresh_key="diagnostics")

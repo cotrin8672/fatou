@@ -60,6 +60,12 @@ pub fn run() -> Result<(), DynError> {
 /// encoding is negotiated from `general.positionEncodings`.
 pub fn serve(connection: &Connection) -> Result<(), DynError> {
     let (id, params) = connection.initialize_start()?;
+    // lsp-types 0.97 spells this capability singular, but Neovim 0.12
+    // advertises the plural wire key. Preserve it before deserialization.
+    let plural_diagnostic_refresh = params
+        .pointer("/capabilities/workspace/diagnostics/refreshSupport")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let params: InitializeParams = serde_json::from_value(params)?;
     let encoding = negotiate_position_encoding(&params.capabilities);
     let workspace_roots = workspace_roots(&params);
@@ -79,7 +85,8 @@ pub fn serve(connection: &Connection) -> Result<(), DynError> {
         completion_defaults.is_some_and(|fields| fields.iter().any(|field| field == "data"));
     let completion_edit_range_defaults =
         completion_defaults.is_some_and(|fields| fields.iter().any(|field| field == "editRange"));
-    let diagnostic_refresh = supports_diagnostic_refresh(&params.capabilities);
+    let diagnostic_refresh =
+        plural_diagnostic_refresh || supports_diagnostic_refresh(&params.capabilities);
     let inlay_hint_refresh = supports_inlay_hint_refresh(&params.capabilities);
     let semantic_tokens_refresh = params
         .capabilities
