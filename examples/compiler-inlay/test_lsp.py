@@ -16,7 +16,7 @@ assert report["source"] == source
 assert Path(report["sourcePath"]).resolve() == FILE
 assert len(report["hints"]) == 5
 extra_reports = [json.loads(Path(x).read_text(encoding="utf-8")) for x in sys.argv[3:]]
-assert len(extra_reports) in (0, 3)
+assert len(extra_reports) in (0, 3, 4)
 assert all(x["sourcePath"] == report["sourcePath"] and x["source"] == source for x in extra_reports)
 
 
@@ -30,6 +30,8 @@ class Wire:
         )
         self.ids = itertools.count(1)
         self.refreshes = 0
+        self.diagnostic_refreshes = 0
+        self.publishes = []
 
     def send(self, **params):
         content = json.dumps({"jsonrpc": "2.0", **params}).encode()
@@ -52,13 +54,17 @@ class Wire:
             reply = json.loads(self.p.stdout.read(int(headers["content-length"])))
             if reply.get("method") == "workspace/inlayHint/refresh":
                 self.refreshes += 1
+            if reply.get("method") == "workspace/diagnostic/refresh":
+                self.diagnostic_refreshes += 1
+            if reply.get("method") == "textDocument/publishDiagnostics":
+                self.publishes.append(reply["params"])
             if "method" in reply and "id" in reply:
                 self.send(id=reply["id"], result=[])
             if "method" not in reply and reply.get("id") == call:
                 return reply
 
 
-def run(encoding):
+def run(encoding, pull=True):
     c = Wire(HERE)
     p = c.p
     try:
@@ -67,8 +73,9 @@ def run(encoding):
             {
                 "rootUri": None,
                 "capabilities": {
-                    "workspace": {"inlayHint": {"refreshSupport": True}},
+                    "workspace": {"inlayHint": {"refreshSupport": True}, "diagnostic": {"refreshSupport": True}},
                     "general": {"positionEncodings": [encoding]},
+                    **({"textDocument": {"diagnostic": {}}} if pull else {}),
                 },
             },
         )["result"]
@@ -168,10 +175,81 @@ def run(encoding):
                     assert all("did not narrow" not in h["tooltip"] and "no normal return" not in h["tooltip"] for h in found), found
             c.request("fatou/compilerHintsClear", {})
             assert menu() == []
+        if len(extra_reports) == 4:
+            snapshot = extra_reports[3]
+            assert len(snapshot["diagnostics"]) == 1
+            raw = snapshot["diagnostics"][0]
+            assert raw["kind"] == "runtimeDispatch" and raw["binding"] == ""
+            line_text = raw["anchor"]
+            line = source.splitlines().index(line_text)
+            end_col = len(line_text.encode("utf-8")) if encoding == "utf-8" else len(line_text.encode("utf-16-le")) // 2
+            expected_range = {"start": {"line": line, "character": 0}, "end": {"line": line, "character": end_col}}
+
+            def pull_report(previous=None):
+                return c.request("textDocument/diagnostic", {
+                    "textDocument": {"uri": URI},
+                    **({"previousResultId": previous} if previous is not None else {}),
+                })["result"]
+
+            def compiler_diags(items):
+                return [x for x in items if x.get("source") == "Fatou compiler"]
+
+            def pushed(with_warning):
+                import time
+                for _ in range(50):
+                    # A request barrier drains server messages. The analysis
+                    # worker may publish ordinary diagnostics asynchronously.
+                    c.request("textDocument/inlayHint", {
+                        "textDocument": {"uri": URI},
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 99, "character": 0}},
+                    })
+                    here = [x["diagnostics"] for x in c.publishes if x["uri"] == URI]
+                    if here and bool(compiler_diags(here[-1])) == with_warning and any(
+                        x.get("code") == "unreachable-code" for x in here[-1]
+                    ):
+                        return here[-1]
+                    time.sleep(.02)
+                raise AssertionError(here[-4:])
+
+            baseline = pull_report() if pull else pushed(False)
+            bad = copy.deepcopy(snapshot)
+            bad["diagnostics"][0]["startByte"] += 1
+            assert "error" in import_(target(), bad)
+            bad = copy.deepcopy(snapshot)
+            bad["diagnostics"] *= 257
+            assert "error" in import_(target(), bad)
+            assert import_(target(), snapshot)["result"] == {"imported": len(snapshot["hints"])}
+            assert any(h["label"] == "::Any" for h in menu())
+            if pull:
+                active = pull_report(baseline["resultId"])
+                assert active["kind"] == "full" and active["resultId"] != baseline["resultId"]
+                assert pull_report(active["resultId"]) == {"kind": "unchanged", "resultId": active["resultId"]}
+                rows = active["items"]
+                assert c.diagnostic_refreshes > 0
+            else:
+                rows = pushed(True)
+                assert c.diagnostic_refreshes == 0
+            assert any(x.get("code") == "unreachable-code" for x in rows)
+            [warning] = compiler_diags(rows)
+            assert warning["code"] == "runtime-dispatch" and warning["severity"] == 2
+            assert warning["range"] == expected_range, (encoding, warning)
+            c.send(method="textDocument/didSave", params={"textDocument": {"uri": URI}})
+            assert not compiler_diags(pull_report()["items"] if pull else pushed(False))
+            assert import_(target(), snapshot)["result"] == {"imported": len(snapshot["hints"])}
+            assert compiler_diags(pull_report()["items"] if pull else pushed(True))
+            c.request("fatou/compilerHintsClear", {})
+            assert not compiler_diags(pull_report()["items"] if pull else pushed(False))
+            assert import_(target(), snapshot)["result"] == {"imported": len(snapshot["hints"])}
+            assert compiler_diags(pull_report()["items"] if pull else pushed(True))
+            c.send(method="textDocument/didChange", params={
+                "textDocument": {"uri": URI, "version": 2},
+                "contentChanges": [{"text": source + "# edit\n"}],
+            })
+            assert not compiler_diags(pull_report()["items"] if pull else pushed(False))
         c.request("shutdown", None)
         c.send(method="exit")
         p.wait(timeout=3)
-        print(json.dumps({"encoding": encoding, "verified": len(result), "extra_inferred": 4 if extra_reports else 0, "refreshes": c.refreshes}))
+        print(json.dumps({"encoding": encoding, "pull": pull, "verified": len(result), "extra_inferred": 4 if extra_reports else 0, "refreshes": c.refreshes}))
     finally:
         if p.poll() is None:
             p.kill()
@@ -180,3 +258,5 @@ def run(encoding):
 
 for enc in ("utf-8", "utf-16"):
     run(enc)
+    if len(extra_reports) == 4:
+        run(enc, pull=False)

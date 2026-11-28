@@ -170,6 +170,7 @@ pub(crate) enum ReadJob {
         path: PathBuf,
         text: Arc<TextBuffer>,
         rules: Arc<ServerRules>,
+        compiler_diagnostics: Vec<lsp_types::Diagnostic>,
         /// The `resultId` the client last held for this document, if any; a
         /// match against the freshly computed id collapses the report to
         /// `Unchanged` (see [`diagnostic_report`]).
@@ -1083,10 +1084,12 @@ fn run_read_single(
             text,
             rules,
             previous_result_id,
+            compiler_diagnostics,
             sender,
         } => {
-            let items =
+            let mut items =
                 document_diagnostics_via_db(&snapshot, &path, &text, encoding, &rules, contexts);
+            items.extend(compiler_diagnostics);
             let result = diagnostic_report(items, previous_result_id.as_deref());
             let _ = sender.send(Message::Response(Response::new_ok(id, result)));
         }
@@ -1671,6 +1674,7 @@ mod tests {
             text,
             rules: ServerRules::defaults(),
             previous_result_id: None,
+            compiler_diagnostics: Vec::new(),
             sender: ReadReply::new(sender),
         };
         let expected = response(&db, job.clone(), receiver.clone());

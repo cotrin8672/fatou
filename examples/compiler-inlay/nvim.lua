@@ -46,7 +46,8 @@ local function report_to_buffer(buf, client, data, current)
         return
       end
       vim.lsp.inlay_hint.enable(true, { bufnr = buf })
-      notify(('Imported %d compiler type hints'):format(response.imported))
+      notify(('Imported %d compiler type hints and %d performance diagnostics'):format(
+        response.imported, #(report.diagnostics or {})))
     end, buf)
   end, buf)
 end

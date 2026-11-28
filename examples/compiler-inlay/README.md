@@ -1,4 +1,4 @@
-# Opt-in Julia compiler snapshot inlay hints
+# Opt-in Julia compiler hints and performance diagnostics
 
 This is an experimental example; Fatou never launches Julia or loads your
 workspace to obtain a hint. Until an explicit compiler watch or import, Julia source gets no
@@ -26,7 +26,7 @@ launch Julia. Follow the next section for real Julia compiler inference.
    a function and concrete argument tuple (e.g. `MyModule.solve` and
    `Tuple{Vector{Float64}}`). Confirm once if you trust the file.
    No custom Julia file or JSON report is necessary. On each save, a fresh
-   Julia subprocess updates the actual compiler hints asynchronously.
+   Julia subprocess updates the compiler type hints and performance diagnostics asynchronously.
    Unsaved changes invalidate old hints; source is never executed on
    keystrokes. Use `:FatouCompilerHintsClear` to stop the watch and clear
    the results. One watch per Fatou client is supported.
@@ -43,6 +43,32 @@ Julia project found by walking up from the buffer, and must emit exactly
 one snapshot on stdout. Keep logging on stderr. This supports setups
 such as closure specialization, where the driver may construct a closure
 but inspect rather than run its body.
+
+## Performance diagnostics for the selected specialization
+
+- **`runtime-dispatch` (Warning):** an ordinary dynamic Julia call remains
+  in the optimized typed IR for a source line owned by the selected method.
+  A source line with several such calls receives one warning. It is not
+  enough for an expression or return value to have an inferred type of
+  `Any` or a small union.
+- **`captured-boxed-variable` (Information):** the unoptimized typed IR
+  creates a `Core.Box` in a source-matched slot, or the closure you selected
+  has a `Core.Box` field. The latter attaches to the verified local function
+  name, without guessing the outer declaration's location.
+- A warning does not measure frequency, allocation size, or slowdown.
+  Profile or measure with `@allocated` and a representative input before
+  optimizing. Missing warnings do not certify type stability: intrinsic and
+  builtin calls (including builtin splat forwarding), statically resolved
+  invokes, inlined callees, and ambiguous macro-covered lines are excluded.
+
+For example, choose `performance` in the bundled fixture and
+`Tuple{Vector{Any}}` to see a warning at the use of an erased value. The
+same function specialized at `Tuple{Vector{Int}}` does not warn.
+For a closure returned by your own factory, have a trusted driver load
+the definition-only file using `load_trusted!`, construct the closure, and
+call `export_snapshot(stdout, receipt, step!, Tuple{Vector{ComplexF64}})`.
+The bridge does not invoke the selected specialization. The driver must
+not start the main sweep.
 
 ## Manual snapshot import
 
@@ -85,11 +111,19 @@ A trusted client sends the custom request `fatou/compilerHintsTarget` with
 `fatou/compilerHintsImport` with `{uri,version,ticket,snapshot}`; its snapshot
 is the exact report in the file above. A successful request returns
 `{"imported": N}`. The server verifies exact source path and bytes, anchor
-byte ranges, document identity/version, and limits (1 MiB source, 256 hints).
+byte ranges, document identity/version, and independent limits (1 MiB
+source, 256 hints and 256 diagnostics). The optional `diagnostics` array
+accepts `startByte`, `endByte`, `anchor`, `kind`, and `binding` per record.
+Kinds are `boxedCapture` and `runtimeDispatch`; runtime dispatch uses an empty
+binding. Ranges are UTF-8 half-open source offsets. Existing reports that
+omit diagnostics still import, and `imported` counts type hints only.
 It never uses these parameters to read the filesystem or execute anything.
 Then use ordinary `textDocument/inlayHint`. Clients can request
 `fatou/compilerHintsClear` to remove the loaded snapshot. Fatou requests an
-inlay refresh only if the client advertises support.
+inlay refresh only if the client advertises support. Performance diagnostics
+are combined with the same document's ordinary diagnostics. A pull report's
+result ID covers the combined items, and a supporting pull client receives
+`workspace/diagnostic/refresh` when the compiler diagnostics change.
 
 ### Scope
 
@@ -104,7 +138,7 @@ inlay refresh only if the client advertises support.
   return annotations. A compiler result of `Any` indicates no narrower
   inferred answer for this signature; an absent or unmapped result emits
   no hint. `Union{}` explains no normal return, not necessarily a throw.
-  Small unions such as `Union{Nothing, Int64}` are displayed without warnings.
+  A small union such as `Union{Nothing, Int64}` is not itself a warning.
   To reduce noise, clear the current report or disable inlays for that buffer;
   there is no separate type filter in this prototype. Long labels are
   shortened, with full types in tooltips.
@@ -116,3 +150,14 @@ inlay refresh only if the client advertises support.
   changes or a restart. It is a clearly dated-to-world snapshot, not live
   Julia state across processes. Windows/UNC path conversion uses Fatou's
   existing codec; alternate path spelling or symlinks may fail closed.
+
+
+### Regression checks
+
+Run `julia --startup-file=no examples/compiler-inlay/test_bridge.jl`,
+`cargo test --lib compiler_hints`, and `cargo test --test lsp`.
+Run `demo.jl` five times with `callers`, `any`, `bottom`, `optional`, and
+`performance` respectively, writing UTF-8 JSON. Pass these five paths in
+that order to `test_lsp.py <fatou-binary> <json-paths...>`.
+`test_neovim_performance.lua` tests save, edit, and clear in a temporary
+Neovim session with the candidate Fatou binary and Julia 1.13.4 on PATH.

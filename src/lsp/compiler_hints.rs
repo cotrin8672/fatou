@@ -5,7 +5,10 @@
 
 use std::path::Path;
 
-use lsp_types::{InlayHint, InlayHintKind, InlayHintLabel, InlayHintTooltip, Range, Uri};
+use lsp_types::{
+    Diagnostic, DiagnosticSeverity, InlayHint, InlayHintKind, InlayHintLabel, InlayHintTooltip,
+    NumberOrString, Range, Uri,
+};
 use serde::Deserialize;
 
 use crate::parser::{is_ident_continue, is_ident_start};
@@ -17,6 +20,7 @@ pub(super) const CLEAR: &str = "fatou/compilerHintsClear";
 
 const MAX_SOURCE_BYTES: usize = 1_048_576;
 const MAX_HINTS: usize = 256;
+const MAX_DIAGNOSTICS: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -42,6 +46,8 @@ pub(super) struct CompilerReport {
     world: String,
     signature: String,
     hints: Vec<ReportHint>,
+    #[serde(default)]
+    diagnostics: Vec<ReportDiagnostic>,
 }
 
 #[derive(Deserialize)]
@@ -61,10 +67,28 @@ enum HintKind {
     Return,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReportDiagnostic {
+    start_byte: usize,
+    end_byte: usize,
+    anchor: String,
+    kind: DiagnosticKind,
+    binding: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum DiagnosticKind {
+    BoxedCapture,
+    RuntimeDispatch,
+}
+
 pub(super) struct ImportedHints {
     pub(super) uri: Uri,
     pub(super) version: i32,
     hints: Vec<InlayHint>,
+    pub(super) diagnostics: Vec<Diagnostic>,
 }
 
 fn safe_display(s: &str, limit: usize) -> bool {
@@ -109,6 +133,9 @@ impl ImportedHints {
         }
         if snapshot.source != buffer.text() {
             return Err("compiler hints source does not match the current buffer");
+        }
+        if snapshot.diagnostics.len() > MAX_DIAGNOSTICS {
+            return Err("too many compiler diagnostics");
         }
         if snapshot.hints.len() > MAX_HINTS
             || !safe_display(&snapshot.julia_version, 64)
@@ -196,10 +223,93 @@ impl ImportedHints {
         if hints.windows(2).any(|w| w[0].position == w[1].position) {
             return Err("multiple compiler hints at the same source position");
         }
+        let mut diagnostics = Vec::with_capacity(snapshot.diagnostics.len());
+        let mut seen = std::collections::HashSet::new();
+        for item in snapshot.diagnostics {
+            let start = item.start_byte;
+            let end = item.end_byte;
+            let source = buffer.text();
+            if start >= end
+                || source.get(start..end) != Some(item.anchor.as_str())
+                || !safe_display(&item.anchor.replace('\t', " "), MAX_SOURCE_BYTES)
+            {
+                return Err("compiler diagnostic has an invalid source anchor");
+            }
+            let before = source[..start].rsplit('\n').next().unwrap_or("");
+            let after = source[end..].split('\n').next().unwrap_or("");
+            let ident = |s: &str| {
+                let mut chars = s.chars();
+                safe_display(s, 256)
+                    && chars.next().is_some_and(is_ident_start)
+                    && chars.all(is_ident_continue)
+            };
+            let (code, severity, message) = match item.kind {
+                DiagnosticKind::BoxedCapture => {
+                    let lhs = before.trim().is_empty()
+                        && item.anchor == item.binding
+                        && after.trim_start().starts_with('=')
+                        && !after.trim_start().starts_with("==")
+                        && !after.trim_start().starts_with("=>");
+                    let function = (before.trim() == "function" || before.trim().is_empty())
+                        && after.starts_with('(');
+                    if !ident(&item.anchor) || !ident(&item.binding) || !(lhs || function) {
+                        return Err(
+                            "compiler boxed-capture diagnostic has an invalid binding anchor",
+                        );
+                    }
+                    (
+                        "captured-boxed-variable",
+                        DiagnosticSeverity::INFORMATION,
+                        format!(
+                            "Captured variable `{}` is stored in Core.Box for this specialization.",
+                            item.binding
+                        ),
+                    )
+                }
+                DiagnosticKind::RuntimeDispatch => {
+                    if !item.binding.is_empty()
+                        || !before.is_empty()
+                        || !after.is_empty()
+                        || item.anchor.trim().is_empty()
+                    {
+                        return Err(
+                            "compiler runtime-dispatch diagnostic must span one source line",
+                        );
+                    }
+                    ("runtime-dispatch", DiagnosticSeverity::WARNING,
+                        "Runtime Julia dispatch remains after optimization for this specialization.".into())
+                }
+            };
+            if !seen.insert((start, end, code, item.binding)) {
+                return Err("duplicate compiler diagnostic");
+            }
+            diagnostics.push(Diagnostic {
+                range: Range::new(
+                    lines.byte_to_position(start, encoding),
+                    lines.byte_to_position(end, encoding),
+                ),
+                severity: Some(severity),
+                code: Some(NumberOrString::String(code.into())),
+                source: Some("Fatou compiler".into()),
+                message,
+                ..Default::default()
+            });
+        }
+        diagnostics.sort_by(|a, b| {
+            let key = |d: &Diagnostic| {
+                (
+                    d.range.start.line,
+                    d.range.start.character,
+                    d.range.end.character,
+                )
+            };
+            key(a).cmp(&key(b)).then_with(|| a.message.cmp(&b.message))
+        });
         Ok(Self {
             uri,
             version,
             hints,
+            diagnostics,
         })
     }
 

@@ -198,6 +198,7 @@ struct ReadMeta {
     version: Option<i32>,
     text: Option<Arc<TextBuffer>>,
     rewrite_epoch: Option<u64>,
+    compiler_diag_stale: Option<bool>,
 }
 
 pub(crate) struct GlobalState {
@@ -405,13 +406,19 @@ impl GlobalState {
             return;
         };
         let rules = Arc::clone(&self.config_for(&uri).rules);
+        let compiler_diagnostics = self.compiler_diagnostics(&uri).to_vec();
         let reply = self.read_reply(id.clone(), Some(&uri));
+        self.inflight_reads
+            .get_mut(&id)
+            .unwrap()
+            .compiler_diag_stale = Some(false);
         self.dispatch_read(ReadJob::DocumentDiagnostic {
             id,
             path: path_for(&uri),
             text,
             rules,
             previous_result_id: params.previous_result_id,
+            compiler_diagnostics,
             sender: reply,
         });
     }
@@ -680,9 +687,10 @@ impl GlobalState {
         match result {
             Ok(snapshot) => {
                 let count = snapshot.len();
-                self.compiler_hints = Some(snapshot);
+                let previous = self.compiler_hints.replace(snapshot);
                 self.respond_ok(id, serde_json::json!({"imported": count}));
                 self.send_inlay_hint_refresh();
+                self.compiler_diagnostics_changed(previous.as_ref());
             }
             Err(err) => self.respond_err(id, err),
         }
@@ -690,8 +698,64 @@ impl GlobalState {
 
     fn clear_compiler_hints(&mut self) {
         self.compiler_ticket = None;
-        if self.compiler_hints.take().is_some() {
+        if let Some(previous) = self.compiler_hints.take() {
             self.send_inlay_hint_refresh();
+            self.compiler_diagnostics_changed(Some(&previous));
+        }
+    }
+
+    fn compiler_diagnostics(&self, uri: &Uri) -> &[Diagnostic] {
+        self.compiler_hints
+            .as_ref()
+            .filter(|s| {
+                s.uri == *uri
+                    && self
+                        .documents
+                        .get(uri)
+                        .is_some_and(|d| d.version == s.version)
+            })
+            .map_or(&[], |s| &s.diagnostics)
+    }
+
+    fn compiler_diagnostics_changed(&mut self, previous: Option<&compiler_hints::ImportedHints>) {
+        let old = previous
+            .filter(|s| !s.diagnostics.is_empty())
+            .map(|s| &s.uri);
+        let new = self
+            .compiler_hints
+            .as_ref()
+            .filter(|s| !s.diagnostics.is_empty())
+            .map(|s| &s.uri);
+        if old.is_none() && new.is_none() {
+            return;
+        }
+        if old == new
+            && previous
+                .zip(self.compiler_hints.as_ref())
+                .is_some_and(|(a, b)| a.diagnostics == b.diagnostics)
+        {
+            return;
+        }
+        // Invalidate only diagnostic reads for affected documents; a compiler
+        // report can change even when both text and document version are equal.
+        for read in self.inflight_reads.values_mut() {
+            if read
+                .uri
+                .as_ref()
+                .is_some_and(|uri| Some(uri) == old || Some(uri) == new)
+                && let Some(stale) = &mut read.compiler_diag_stale
+            {
+                *stale = true;
+            }
+        }
+        if self.pull_diagnostics {
+            self.send_diagnostic_refresh();
+        } else {
+            for uri in old.into_iter().chain(new.filter(|uri| Some(*uri) != old)) {
+                if let Some(doc) = self.documents.get(uri) {
+                    self.publish_merged(uri.clone(), Some(doc.version));
+                }
+            }
         }
     }
 
@@ -1272,6 +1336,7 @@ impl GlobalState {
                 version: document.map(|doc| doc.version),
                 text: document.map(|doc| Arc::clone(&doc.text)),
                 rewrite_epoch,
+                compiler_diag_stale: None,
             },
         );
         ReadReply::new(self.out_tx.clone()).with_cancelled(cancelled)
@@ -1667,6 +1732,7 @@ impl GlobalState {
     pub(crate) fn on_outbound(&mut self, outbound: Outbound) {
         match outbound {
             Outbound::EnvironmentFilesChanged(changes) => {
+                self.clear_compiler_hints();
                 self.on_watched_files(DidChangeWatchedFilesParams { changes });
             }
             Outbound::Diagnostics {
@@ -1778,6 +1844,7 @@ impl GlobalState {
             return;
         };
         if meta.context_epoch != self.context_epoch
+            || meta.compiler_diag_stale == Some(true)
             || meta
                 .rewrite_epoch
                 .is_some_and(|epoch| epoch != self.rewrite_epoch)
@@ -1855,6 +1922,7 @@ impl GlobalState {
         for source in [graph, environment].into_iter().flatten() {
             diagnostics.extend(source.iter().cloned());
         }
+        diagnostics.extend_from_slice(self.compiler_diagnostics(&uri));
         self.publish(uri, diagnostics, version);
     }
 
@@ -2998,6 +3066,68 @@ mod tests {
         assert_eq!(
             diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
             vec!["no [compat] bound on julia"],
+        );
+    }
+
+    #[test]
+    fn compiler_hints_reject_a_pull_queued_before_same_version_diagnostics_changed() {
+        let (mut state, channels) = test_state_with_channels();
+        state.pull_diagnostics = true;
+        let file = std::env::temp_dir().join("CompilerDiagnosticRace.jl");
+        let uri = uri::from_path(&file).unwrap();
+        let source = "f(x) = x()\n";
+        did_open(&mut state, &uri, source);
+
+        let queue = |state: &mut GlobalState, id: i32| {
+            state.on_request(Request::new(
+                id.into(),
+                DocumentDiagnosticRequest::METHOD.to_string(),
+                serde_json::json!({"textDocument":{"uri":uri}}),
+            ));
+            assert!(matches!(
+                channels.read.try_recv().unwrap(),
+                ReadJob::DocumentDiagnostic { .. }
+            ));
+        };
+        queue(&mut state, 1);
+        state.on_request(Request::new(
+            2.into(),
+            compiler_hints::TARGET.into(),
+            serde_json::json!({"uri":uri}),
+        ));
+        let Message::Response(target) = channels.client.try_recv().unwrap() else {
+            panic!("expected target response")
+        };
+        let target = target.response_result.unwrap();
+        state.on_request(Request::new(3.into(), compiler_hints::IMPORT.into(), serde_json::json!({
+            "uri":uri, "version":1, "ticket":target["ticket"],
+            "snapshot":{
+                "source":source,"sourcePath":file,"juliaVersion":"1.13.4","world":"7",
+                "signature":"f Tuple{Function}", "hints":[],
+                "diagnostics":[{"startByte":0,"endByte":10,"anchor":"f(x) = x()","kind":"runtimeDispatch","binding":""}]
+            }
+        })));
+        assert_eq!(next_error_code(&channels.client), None);
+        assert_eq!(state.compiler_diagnostics(&uri).len(), 1);
+        state.on_read_reply(
+            Message::Response(Response::new_ok(1.into(), serde_json::Value::Null)),
+            None,
+        );
+        assert_eq!(
+            next_error_code(&channels.client),
+            Some(ErrorCode::ContentModified as i32)
+        );
+
+        queue(&mut state, 4);
+        state.clear_compiler_hints();
+        assert!(state.compiler_diagnostics(&uri).is_empty());
+        state.on_read_reply(
+            Message::Response(Response::new_ok(4.into(), serde_json::Value::Null)),
+            None,
+        );
+        assert_eq!(
+            next_error_code(&channels.client),
+            Some(ErrorCode::ContentModified as i32)
         );
     }
 

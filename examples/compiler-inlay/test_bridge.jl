@@ -46,3 +46,37 @@ mktempdir() do dir
     end
 end
 println("bridge: concrete specializations, Any, bottom, small Union, UTF-8 and stale world passed")
+
+F = CompilerHintFixture
+kind(r, code) = filter(d -> d.kind == code, r.diagnostics)
+boxed(r) = kind(r, "boxedCapture")
+dispatched(r) = kind(r, "runtimeDispatch")
+assignment_box = only(boxed(infer(receipt, F.closure_factory, Tuple{Int})))
+@assert assignment_box.anchor == assignment_box.binding == "work"
+step! = F.closure_factory(1)
+closure = infer(receipt, step!, Tuple{typeof(F.perf_kernel)})
+@assert only(boxed(closure)).anchor == "step!"
+@assert only(boxed(closure)).binding == "work"
+@assert strip(only(dispatched(closure)).anchor) == "work = f(work)"
+performance = infer(receipt, F.performance, Tuple{Vector{Any}})
+@assert strip(only(dispatched(performance)).anchor) == "result = perf_kernel(𐐀) + perf_kernel(𐐀)"
+@assert any(h -> h.anchor == "𐐀" && h.inferredType == "Any", performance.hints)
+@assert length(dispatched(infer(receipt, F.apply_callback, Tuple{F.ErasedCallback, Int}))) == 1
+@assert length(dispatched(infer(receipt, F.apply_field, Tuple{F.AbstractField}))) == 1
+for (f, args) in [
+    (F.performance, Tuple{Vector{Int}}),
+    (F.apply_callback, Tuple{F.ConcreteCallback{typeof(F.perf_kernel)}, Int}),
+    (F.any_input, Tuple{Vector{Any}}),
+    (F.maybe_none, Tuple{Bool}),
+    (F.split_union, Tuple{Bool}),
+    (F.ambiguous_macro, Tuple{Vector{Any}}),
+    (F.inline_only, Tuple{Vector{Any}}),
+]
+    @assert isempty(dispatched(infer(receipt, f, args))) (f, args)
+end
+for report in (performance, closure)
+    for d in report.diagnostics
+        @assert String(collect(codeunits(report.source))[d.startByte+1:d.endByte]) == d.anchor
+    end
+end
+println("bridge: captured boxes, dynamic calls in three patterns, filtering, and diagnostic provenance passed")
