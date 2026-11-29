@@ -33,11 +33,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Path dist,dist/examples/compiler-inlay,artifact | Out-Null
-          foreach ($file in @('README.md', 'bridge.jl', 'demo.jl', 'fixture.jl', 'nvim.lua', 'watch-demo.jl', 'watch-function.jl')) {
+          foreach ($file in @('README.md', 'bridge.jl', 'demo.jl', 'fixture.jl', 'nvim.lua', 'watch-demo.jl', 'watch-function.jl', 'watch-performance-closure.jl', 'test_neovim_performance.lua')) {
             Copy-Item -LiteralPath "examples/compiler-inlay/$file" -Destination dist/examples/compiler-inlay
           }
           Copy-Item -LiteralPath 'target/x86_64-pc-windows-msvc/release/fatou.exe',LICENSE,README.md -Destination dist
-          if ((& ./dist/fatou.exe --version) -ne 'fatou 0.27.4') { throw 'Unexpected version' }
+          if ((& ./dist/fatou.exe --version) -ne 'fatou 0.27.5') { throw 'Unexpected version' }
           Compress-Archive -Path dist/* -DestinationPath artifact/fatou-windows-x64.zip
           (Get-FileHash artifact/fatou-windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content artifact/sha256.txt
           $env:GITHUB_SHA | Set-Content artifact/commit.txt
@@ -67,3 +67,28 @@ jobs:
           julia --startup-file=no "--project=$member" -e 'using Pkg; Pkg.instantiate()'
           node ./scripts/editor-workflow-smoke.mjs 'target/x86_64-pc-windows-msvc/release/fatou.exe' $member
           julia --startup-file=no ./examples/compiler-inlay/test_bridge.jl
+
+      - name: Test performance snapshot diagnostics over the Windows LSP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import subprocess
+          from pathlib import Path
+
+          binary = Path("target/x86_64-pc-windows-msvc/release/fatou.exe")
+          examples = Path("examples/compiler-inlay")
+          output = Path("perf-snapshot")
+          output.mkdir(exist_ok=True)
+          names = ("callers", "any", "bottom", "optional", "performance")
+          paths = [output / (name + ".json") for name in names]
+          for name, path in zip(names, paths, strict=True):
+              with path.open("wb") as stream:
+                  subprocess.run(
+                      ["julia", "--startup-file=no", str(examples / "demo.jl"), name],
+                      check=True,
+                      stdout=stream,
+                  )
+          subprocess.run(["python", str(examples / "test_lsp.py"), str(binary), *map(str, paths)], check=True)
+          '@ | python -

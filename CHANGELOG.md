@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.5 (fork)
+
+- Report captured-variable boxing and surviving runtime dispatch in opt-in Julia compiler watch snapshots.
+- Explain both compiler diagnostics from the editor Code Actions menu without editing or executing code.
+- Keep compiler diagnostic refresh compatible with both workspace diagnostic capability spellings.
+
 ## 0.27.4 (fork)
 
 - Resolve declared Julia workspace members through their shared manifest while keeping the member's own direct dependencies.
